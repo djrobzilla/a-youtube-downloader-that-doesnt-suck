@@ -1,5 +1,6 @@
 """The only module that talks to yt-dlp (and, through it, ffmpeg)."""
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,11 +9,31 @@ from yt_dlp.utils import DownloadError as _YtDlpError
 
 from yta.queue import DownloadFailed
 
-_QUIET = {"quiet": True, "no_warnings": True, "noprogress": True}
+class _SilentLogger:
+    """Swallows yt-dlp's console output; errors surface as exceptions,
+    which the queue turns into per-item error rows."""
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
+_QUIET = {"quiet": True, "no_warnings": True, "noprogress": True,
+          "logger": _SilentLogger(),
+          "color": {"stdout": "never", "stderr": "never"}}
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _short_reason(msg: str, limit: int = 80) -> str:
-    msg = msg.removeprefix("ERROR: ").strip()
+    msg = _ANSI.sub("", msg).removeprefix("ERROR: ").strip()
     first = msg.splitlines()[0] if msg else "download failed"
     return first if len(first) <= limit else first[: limit - 1] + "…"
 

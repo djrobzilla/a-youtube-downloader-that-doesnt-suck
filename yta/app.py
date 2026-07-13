@@ -160,9 +160,14 @@ class YtaApp(App):
                            self.config.output_dir)
 
     def on_select_changed(self, event: Select.Changed) -> None:
+        # Select fires Changed on mount too; only persist real changes.
         if event.select.id == "format":
+            if self.config.audio_format == str(event.value):
+                return
             self.config.audio_format = str(event.value)
         elif event.select.id == "parallel":
+            if self.config.parallel == int(event.value):
+                return
             self.config.parallel = int(event.value)
             self.queue.set_parallel(self.config.parallel)
         else:

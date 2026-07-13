@@ -15,6 +15,17 @@ class FakeDownloader:
         on_progress("converting", 100.0)
 
 
+async def test_launching_app_does_not_save_config(tmp_path, monkeypatch):
+    saves = []
+    monkeypatch.setattr("yta.app.save_config",
+                        lambda cfg, *a, **kw: saves.append(cfg))
+    app = YtaApp(downloader=FakeDownloader(),
+                 config=Config(output_dir=str(tmp_path)))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+    assert saves == []  # Select fires Changed on mount; must not persist
+
+
 async def test_paste_url_adds_row_and_completes(tmp_path):
     app = YtaApp(downloader=FakeDownloader(),
                  config=Config(output_dir=str(tmp_path)))
