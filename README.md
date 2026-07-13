@@ -22,9 +22,17 @@ First launch creates a `.venv` and installs dependencies (Textual, yt-dlp).
 - **Format**, **Output dir** (press Enter to save), and **Parallel**
   downloads are set in the bar below the input; settings persist to
   `~/.config/yta/config.json`.
-- Keys: **q** quit · **d** remove selected item · **r** retry failed.
+- Keys (act when focus is on the queue table — press Tab to leave the
+  URL box): **space** pause/resume · **h** history · **o** open output
+  folder · **d** remove selected item · **r** retry failed · **q** quit.
+- Pause interrupts in-flight downloads; yt-dlp keeps the partial file
+  and resumes from the same byte offset. Items already converting
+  finish first.
+- Unfinished queue items and the paused state are restored on next
+  launch; history and queue state live in `~/.local/share/yta/state.json`.
 
-Note: quitting aborts in-flight downloads; finished files are never touched.
+Note: quitting interrupts in-flight downloads, but they are restored as
+queued on next launch and resume from their partial files.
 
 ## Development
 
