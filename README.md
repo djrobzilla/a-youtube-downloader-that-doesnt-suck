@@ -32,4 +32,6 @@ Note: quitting aborts in-flight downloads; finished files are never touched.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Copyright (c) 2026 Robert Waelder
+
+GPL-3.0 — see [LICENSE](LICENSE).
