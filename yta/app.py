@@ -1,6 +1,7 @@
 """Textual UI for the download queue."""
 
 import threading
+from pathlib import Path
 from shutil import which
 
 from textual import work
@@ -13,6 +14,8 @@ from textual.widgets import (Button, DataTable, Footer, Header, Input, Label,
 from yta.config import ALLOWED_FORMATS, Config, load_config, save_config
 from yta.downloader import YtDlpDownloader
 from yta.queue import DownloadItem, DownloadQueue, Status, is_playlist_url
+from yta.state import (STATE_PATH, AppState, PendingItem, load_state,
+                       record_finished, save_state)
 
 
 def make_bar(percent: float, width: int = 8) -> str:
@@ -48,6 +51,7 @@ class YtaApp(App):
         ("q", "quit", "Quit"),
         ("d", "remove_item", "Remove item"),
         ("r", "retry_failed", "Retry failed"),
+        ("space", "toggle_pause", "Pause/Resume"),
     ]
     CSS = """
     #url { margin: 0 1; }
@@ -65,13 +69,17 @@ class YtaApp(App):
     #playlist-dialog Button { margin: 1 1 0 1; }
     """
 
-    def __init__(self, downloader=None, config: Config | None = None):
+    def __init__(self, downloader=None, config: Config | None = None,
+                 state_path: Path | None = None):
         super().__init__()
         self.config = config or load_config()
         self.downloader = downloader or YtDlpDownloader()
         self.queue = DownloadQueue(self.downloader,
                                    parallel=self.config.parallel,
                                    on_change=self._queue_changed)
+        self._state_path = state_path or STATE_PATH
+        self.state = load_state(self._state_path)
+        self._recorded: set[int] = set()
         self._ui_thread = threading.get_ident()
         self._known_rows: set[str] = set()
         self._column_keys = []
@@ -105,6 +113,12 @@ class YtaApp(App):
                 "ffmpeg not found — downloads will fail to convert. "
                 "Install ffmpeg and restart.",
                 severity="error", timeout=30)
+        if self.state.paused:
+            self.queue.pause()
+        for p in self.state.pending:
+            self.queue.add(p.url, p.audio_format, p.output_dir,
+                           title=p.title)
+        self._update_pause_ui()
 
     # -- queue -> UI ------------------------------------------------------
 
@@ -126,6 +140,11 @@ class YtaApp(App):
             for col_key, value in zip(self._column_keys,
                                       self._row_cells(item)):
                 table.update_cell(key, col_key, value)
+        if (item.status in (Status.DONE, Status.ERROR)
+                and item.id not in self._recorded):
+            self._recorded.add(item.id)
+            record_finished(self.state, item)
+            self._save_state()
 
     def _row_cells(self, item: DownloadItem) -> tuple[str, str, str]:
         return (item.title or "(fetching title…)", item.audio_format,
@@ -140,7 +159,27 @@ class YtaApp(App):
             return "done ✔"
         if item.status is Status.ERROR:
             return f"error: {item.error}"
-        return "queued"
+        return "⏸ paused" if self.queue.paused else "queued"
+
+    def _save_state(self) -> None:
+        self.state.pending = [
+            PendingItem(url=i.url, audio_format=i.audio_format,
+                        output_dir=i.output_dir, title=i.title)
+            for i in self.queue.items
+            if i.status in (Status.QUEUED, Status.DOWNLOADING,
+                            Status.CONVERTING)
+        ]
+        self.state.paused = self.queue.paused
+        try:
+            save_state(self.state, self._state_path)
+        except OSError as exc:
+            self.notify(f"Could not save history: {exc}",
+                        severity="warning")
+
+    def _update_pause_ui(self) -> None:
+        self.sub_title = "⏸ PAUSED" if self.queue.paused else ""
+        for item in self.queue.items:
+            self._refresh_row(item)
 
     # -- user input -------------------------------------------------------
 
@@ -164,6 +203,7 @@ class YtaApp(App):
         else:
             self.queue.add(url, self.config.audio_format,
                            self.config.output_dir)
+            self._save_state()
 
     def on_select_changed(self, event: Select.Changed) -> None:
         # Select fires Changed on mount too; only persist real changes.
@@ -204,6 +244,8 @@ class YtaApp(App):
             elif choice == "video":
                 self.queue.add(url, self.config.audio_format,
                                self.config.output_dir)
+            if choice in ("playlist", "video"):
+                self._save_state()
 
         self.push_screen(PlaylistScreen(len(entries), has_video), handle)
 
@@ -218,11 +260,24 @@ class YtaApp(App):
         if self.queue.remove(int(row_key.value)):
             table.remove_row(row_key)
             self._known_rows.discard(row_key.value)
+            self._save_state()
         else:
             self.notify("Can't remove an active download",
                         severity="warning")
 
     def action_retry_failed(self) -> None:
+        retried = False
         for item in self.queue.items:
-            if item.status is Status.ERROR:
-                self.queue.retry(item.id)
+            if item.status is Status.ERROR and self.queue.retry(item.id):
+                self._recorded.discard(item.id)
+                retried = True
+        if retried:
+            self._save_state()
+
+    def action_toggle_pause(self) -> None:
+        if self.queue.paused:
+            self.queue.resume()
+        else:
+            self.queue.pause()
+        self._update_pause_ui()
+        self._save_state()
