@@ -118,3 +118,63 @@ def test_on_change_fires_for_every_transition():
     assert events[-1] is Status.DONE
     assert Status.DOWNLOADING in events
     assert Status.CONVERTING in events
+
+
+def test_retry_resets_failed_item_and_redownloads():
+    d = FakeDownloader(fail_urls={"bad"})
+    q = DownloadQueue(d, parallel=1)
+    item = q.add("bad", "mp3", "/out", title="t")
+    assert q.wait_idle(2.0)
+    assert item.status is Status.ERROR
+    d.fail_urls.clear()  # "network recovered"
+    assert q.retry(item.id) is True
+    assert q.wait_idle(2.0)
+    assert item.status is Status.DONE
+    assert item.error is None
+
+
+def test_retry_ignores_non_failed_items():
+    q = DownloadQueue(FakeDownloader(), parallel=1)
+    item = q.add("u", "mp3", "/out", title="t")
+    assert q.wait_idle(2.0)
+    assert q.retry(item.id) is False
+    assert q.retry(9999) is False
+
+
+def test_remove_drops_finished_item():
+    q = DownloadQueue(FakeDownloader(), parallel=1)
+    item = q.add("u", "mp3", "/out", title="t")
+    assert q.wait_idle(2.0)
+    assert q.remove(item.id) is True
+    assert q.items == []
+    assert q.remove(item.id) is False
+
+
+def test_remove_refuses_active_item():
+    d = BlockingDownloader()
+    q = DownloadQueue(d, parallel=1)
+    item = q.add("u", "mp3", "/out", title="t")
+    deadline = time.time() + 2.0
+    while not d.started and time.time() < deadline:
+        time.sleep(0.01)
+    assert q.remove(item.id) is False
+    d.release.set()
+    assert q.wait_idle(5.0)
+
+
+def test_set_parallel_starts_more_workers():
+    d = BlockingDownloader()
+    q = DownloadQueue(d, parallel=1)
+    q.add("u1", "mp3", "/out", title="a")
+    q.add("u2", "mp3", "/out", title="b")
+    deadline = time.time() + 2.0
+    while len(d.started) < 1 and time.time() < deadline:
+        time.sleep(0.01)
+    assert len(d.started) == 1
+    q.set_parallel(2)
+    deadline = time.time() + 2.0
+    while len(d.started) < 2 and time.time() < deadline:
+        time.sleep(0.01)
+    assert len(d.started) == 2
+    d.release.set()
+    assert q.wait_idle(5.0)

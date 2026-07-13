@@ -7,6 +7,15 @@ directly; yt-dlp specifics live in yta/downloader.py.
 import threading
 from dataclasses import dataclass
 from enum import Enum
+from urllib.parse import parse_qs, urlparse
+
+
+def is_playlist_url(url: str) -> bool:
+    """True when the URL refers to a playlist (or a video inside one)."""
+    parsed = urlparse(url)
+    if "/playlist" in parsed.path:
+        return True
+    return "list" in parse_qs(parsed.query)
 
 
 class Status(str, Enum):
@@ -64,6 +73,33 @@ class DownloadQueue:
                              daemon=True).start()
         self._maybe_start()
         return item
+
+    def retry(self, item_id: int) -> bool:
+        with self._lock:
+            item = self._items.get(item_id)
+            if item is None or item.status is not Status.ERROR:
+                return False
+            item.status = Status.QUEUED
+            item.progress = 0.0
+            item.error = None
+        self._on_change(item)
+        self._maybe_start()
+        return True
+
+    def remove(self, item_id: int) -> bool:
+        with self._lock:
+            item = self._items.get(item_id)
+            if item is None or item.status in (Status.DOWNLOADING,
+                                               Status.CONVERTING):
+                return False
+            del self._items[item_id]
+            self._order.remove(item_id)
+        return True
+
+    def set_parallel(self, n: int) -> None:
+        with self._lock:
+            self._parallel = min(4, max(1, int(n)))
+        self._maybe_start()
 
     def wait_idle(self, timeout: float | None = None) -> bool:
         with self._idle:
