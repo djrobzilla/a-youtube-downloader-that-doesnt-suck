@@ -1,6 +1,7 @@
 """Textual UI for the download queue."""
 
 import threading
+from shutil import which
 
 from textual import work
 from textual.app import App, ComposeResult
@@ -99,6 +100,11 @@ class YtaApp(App):
         self._column_keys = list(table.add_columns("Title", "Format",
                                                    "Status"))
         self.query_one("#url", Input).focus()
+        if which("ffmpeg") is None:
+            self.notify(
+                "ffmpeg not found — downloads will fail to convert. "
+                "Install ffmpeg and restart.",
+                severity="error", timeout=30)
 
     # -- queue -> UI ------------------------------------------------------
 

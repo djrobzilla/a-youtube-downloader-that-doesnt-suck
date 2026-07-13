@@ -15,6 +15,30 @@ class FakeDownloader:
         on_progress("converting", 100.0)
 
 
+async def test_warns_at_startup_when_ffmpeg_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr("yta.app.which", lambda name: None)
+    notes = []
+    monkeypatch.setattr(YtaApp, "notify",
+                        lambda self, message, **kw: notes.append(message))
+    app = YtaApp(downloader=FakeDownloader(),
+                 config=Config(output_dir=str(tmp_path)))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+    assert any("ffmpeg" in n for n in notes)
+
+
+async def test_no_ffmpeg_warning_when_present(tmp_path, monkeypatch):
+    monkeypatch.setattr("yta.app.which", lambda name: "/usr/bin/ffmpeg")
+    notes = []
+    monkeypatch.setattr(YtaApp, "notify",
+                        lambda self, message, **kw: notes.append(message))
+    app = YtaApp(downloader=FakeDownloader(),
+                 config=Config(output_dir=str(tmp_path)))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+    assert notes == []
+
+
 async def test_launching_app_does_not_save_config(tmp_path, monkeypatch):
     saves = []
     monkeypatch.setattr("yta.app.save_config",
