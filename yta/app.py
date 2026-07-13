@@ -1,0 +1,217 @@
+"""Textual UI for the download queue."""
+
+import threading
+
+from textual import work
+from textual.app import App, ComposeResult
+from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen
+from textual.widgets import (Button, DataTable, Footer, Header, Input, Label,
+                             Select)
+
+from yta.config import ALLOWED_FORMATS, Config, load_config, save_config
+from yta.downloader import YtDlpDownloader
+from yta.queue import DownloadItem, DownloadQueue, Status, is_playlist_url
+
+
+def make_bar(percent: float, width: int = 8) -> str:
+    filled = int(percent / 100 * width)
+    return "▓" * filled + "░" * (width - filled)
+
+
+class PlaylistScreen(ModalScreen[str]):
+    """Asks whether to queue the whole playlist or just the one video."""
+
+    def __init__(self, count: int, has_video: bool):
+        super().__init__()
+        self.count = count
+        self.has_video = has_video
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="playlist-dialog"):
+            yield Label(f"This link is a playlist with {self.count} videos.")
+            with Horizontal():
+                yield Button(f"Whole playlist ({self.count})",
+                             id="playlist", variant="primary")
+                if self.has_video:
+                    yield Button("Just this video", id="video")
+                yield Button("Cancel", id="cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id)
+
+
+class YtaApp(App):
+    TITLE = "YouTube Audio Downloader"
+    BINDINGS = [
+        ("q", "quit", "Quit"),
+        ("d", "remove_item", "Remove item"),
+        ("r", "retry_failed", "Retry failed"),
+    ]
+    CSS = """
+    #url { margin: 0 1; }
+    #settings { height: 3; padding: 0 1; }
+    #settings Label { padding: 1 0 0 1; }
+    #settings Select { width: 14; }
+    #outdir { width: 1fr; }
+    #queue { margin: 0 1; }
+    PlaylistScreen { align: center middle; }
+    #playlist-dialog {
+        width: 64; height: auto; padding: 1 2;
+        border: thick $primary; background: $surface;
+    }
+    #playlist-dialog Horizontal { height: auto; align: center middle; }
+    #playlist-dialog Button { margin: 1 1 0 1; }
+    """
+
+    def __init__(self, downloader=None, config: Config | None = None):
+        super().__init__()
+        self.config = config or load_config()
+        self.downloader = downloader or YtDlpDownloader()
+        self.queue = DownloadQueue(self.downloader,
+                                   parallel=self.config.parallel,
+                                   on_change=self._queue_changed)
+        self._ui_thread = threading.get_ident()
+        self._known_rows: set[str] = set()
+        self._column_keys = []
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Input(placeholder="Paste a YouTube URL and press Enter",
+                    id="url")
+        with Horizontal(id="settings"):
+            yield Label("Format:")
+            yield Select([(f, f) for f in ALLOWED_FORMATS],
+                         value=self.config.audio_format,
+                         id="format", allow_blank=False)
+            yield Label("Output dir:")
+            yield Input(value=self.config.output_dir, id="outdir")
+            yield Label("Parallel:")
+            yield Select([(str(n), n) for n in (1, 2, 3, 4)],
+                         value=self.config.parallel,
+                         id="parallel", allow_blank=False)
+        yield DataTable(id="queue")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one("#queue", DataTable)
+        table.cursor_type = "row"
+        self._column_keys = list(table.add_columns("Title", "Format",
+                                                   "Status"))
+        self.query_one("#url", Input).focus()
+
+    # -- queue -> UI ------------------------------------------------------
+
+    def _queue_changed(self, item: DownloadItem) -> None:
+        if threading.get_ident() == self._ui_thread:
+            self._refresh_row(item)
+        else:
+            self.call_from_thread(self._refresh_row, item)
+
+    def _refresh_row(self, item: DownloadItem) -> None:
+        table = self.query_one("#queue", DataTable)
+        key = str(item.id)
+        if key not in self._known_rows:
+            if not any(i.id == item.id for i in self.queue.items):
+                return  # removed before the update arrived
+            table.add_row(*self._row_cells(item), key=key)
+            self._known_rows.add(key)
+        elif key in table.rows:
+            for col_key, value in zip(self._column_keys,
+                                      self._row_cells(item)):
+                table.update_cell(key, col_key, value)
+
+    def _row_cells(self, item: DownloadItem) -> tuple[str, str, str]:
+        return (item.title or "(fetching title…)", item.audio_format,
+                self._status_text(item))
+
+    def _status_text(self, item: DownloadItem) -> str:
+        if item.status is Status.DOWNLOADING:
+            return f"{make_bar(item.progress)} {item.progress:3.0f}%"
+        if item.status is Status.CONVERTING:
+            return "converting…"
+        if item.status is Status.DONE:
+            return "done ✔"
+        if item.status is Status.ERROR:
+            return f"error: {item.error}"
+        return "queued"
+
+    # -- user input -------------------------------------------------------
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "outdir":
+            value = event.value.strip()
+            if value:
+                self.config.output_dir = value
+                save_config(self.config)
+                self.notify("Output directory saved")
+            return
+        if event.input.id != "url":
+            return
+        url = event.value.strip()
+        event.input.value = ""
+        if not url:
+            return
+        if is_playlist_url(url):
+            self.notify("Checking playlist…")
+            self._probe_playlist(url)
+        else:
+            self.queue.add(url, self.config.audio_format,
+                           self.config.output_dir)
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "format":
+            self.config.audio_format = str(event.value)
+        elif event.select.id == "parallel":
+            self.config.parallel = int(event.value)
+            self.queue.set_parallel(self.config.parallel)
+        else:
+            return
+        save_config(self.config)
+
+    # -- playlists --------------------------------------------------------
+
+    @work(thread=True)
+    def _probe_playlist(self, url: str) -> None:
+        try:
+            entries = self.downloader.fetch_playlist(url)
+        except Exception as exc:  # noqa: BLE001 - show, don't crash
+            self.call_from_thread(self.notify,
+                                  f"Could not read playlist: {exc}",
+                                  severity="error")
+            return
+        self.call_from_thread(self._ask_playlist, url, entries)
+
+    def _ask_playlist(self, url: str, entries) -> None:
+        has_video = "v=" in url
+
+        def handle(choice: str | None) -> None:
+            if choice == "playlist":
+                for entry in entries:
+                    self.queue.add(entry.url, self.config.audio_format,
+                                   self.config.output_dir, title=entry.title)
+            elif choice == "video":
+                self.queue.add(url, self.config.audio_format,
+                               self.config.output_dir)
+
+        self.push_screen(PlaylistScreen(len(entries), has_video), handle)
+
+    # -- actions ----------------------------------------------------------
+
+    def action_remove_item(self) -> None:
+        table = self.query_one("#queue", DataTable)
+        if not table.row_count:
+            return
+        row_key = table.coordinate_to_cell_key(
+            table.cursor_coordinate).row_key
+        if self.queue.remove(int(row_key.value)):
+            table.remove_row(row_key)
+            self._known_rows.discard(row_key.value)
+        else:
+            self.notify("Can't remove an active download",
+                        severity="warning")
+
+    def action_retry_failed(self) -> None:
+        for item in self.queue.items:
+            if item.status is Status.ERROR:
+                self.queue.retry(item.id)
