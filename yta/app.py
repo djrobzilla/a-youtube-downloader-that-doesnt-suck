@@ -1,8 +1,11 @@
 """Textual UI for the download queue."""
 
+import os
+import sys
 import threading
 from pathlib import Path
 from shutil import which
+from subprocess import DEVNULL, Popen
 
 from textual import work
 from textual.app import App, ComposeResult
@@ -21,6 +24,30 @@ from yta.state import (STATE_PATH, AppState, PendingItem, load_state,
 def make_bar(percent: float, width: int = 8) -> str:
     filled = int(percent / 100 * width)
     return "▓" * filled + "░" * (width - filled)
+
+
+def _is_wsl(proc_version: Path = Path("/proc/version")) -> bool:
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        return "microsoft" in proc_version.read_text().lower()
+    except OSError:
+        return False
+
+
+def folder_opener() -> list[str] | None:
+    """Command that opens the CWD in the host file manager, or None.
+
+    Run with cwd=<target folder>; '.' avoids path-translation issues
+    (explorer.exe can't take Linux paths, but opens the CWD fine).
+    """
+    if _is_wsl():
+        return ["explorer.exe", "."]
+    if sys.platform == "darwin":
+        return ["open", "."]
+    if which("xdg-open"):
+        return ["xdg-open", "."]
+    return None
 
 
 class PlaylistScreen(ModalScreen[str]):
@@ -45,6 +72,38 @@ class PlaylistScreen(ModalScreen[str]):
         self.dismiss(event.button.id)
 
 
+class HistoryScreen(ModalScreen):
+    """Read-only table of past downloads, newest first."""
+
+    BINDINGS = [
+        ("escape", "close_history", "Close"),
+        ("h", "close_history", "Close"),
+    ]
+
+    def __init__(self, entries):
+        super().__init__()
+        self.entries = entries
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="history-dialog"):
+            yield Label(f"Download history ({len(self.entries)})")
+            yield DataTable(id="history-table")
+            yield Label("Esc to close", id="history-hint")
+
+    def on_mount(self) -> None:
+        table = self.query_one("#history-table", DataTable)
+        table.cursor_type = "row"
+        table.add_columns("When", "Title", "Format", "Status")
+        for entry in self.entries:
+            when = entry.finished_at.replace("T", " ")[:16]
+            status = ("done ✔" if entry.status == "done"
+                      else f"error: {entry.error}")
+            table.add_row(when, entry.title, entry.audio_format, status)
+
+    def action_close_history(self) -> None:
+        self.dismiss()
+
+
 class YtaApp(App):
     TITLE = "YouTube Audio Downloader"
     BINDINGS = [
@@ -52,6 +111,8 @@ class YtaApp(App):
         ("d", "remove_item", "Remove item"),
         ("r", "retry_failed", "Retry failed"),
         ("space", "toggle_pause", "Pause/Resume"),
+        ("h", "history", "History"),
+        ("o", "open_folder", "Open folder"),
     ]
     CSS = """
     #url { margin: 0 1; }
@@ -67,6 +128,13 @@ class YtaApp(App):
     }
     #playlist-dialog Horizontal { height: auto; align: center middle; }
     #playlist-dialog Button { margin: 1 1 0 1; }
+    HistoryScreen { align: center middle; }
+    #history-dialog {
+        width: 90%; height: 80%; padding: 1 2;
+        border: thick $primary; background: $surface;
+    }
+    #history-table { height: 1fr; margin: 1 0; }
+    #history-hint { color: $text-muted; }
     """
 
     def __init__(self, downloader=None, config: Config | None = None,
@@ -281,3 +349,20 @@ class YtaApp(App):
             self.queue.pause()
         self._update_pause_ui()
         self._save_state()
+
+    def action_history(self) -> None:
+        self.push_screen(HistoryScreen(list(self.state.history)))
+
+    def action_open_folder(self) -> None:
+        path = Path(self.config.output_dir).expanduser()
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.notify(f"Can't open {path}: {exc}", severity="error")
+            return
+        cmd = folder_opener()
+        if cmd is None:
+            self.notify(f"No file manager found — files are in {path}")
+            return
+        # Fire and forget: explorer.exe exits nonzero even on success.
+        Popen(cmd, cwd=str(path), stdout=DEVNULL, stderr=DEVNULL)
