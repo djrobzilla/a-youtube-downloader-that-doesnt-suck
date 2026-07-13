@@ -7,7 +7,7 @@ from pathlib import Path
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError as _YtDlpError
 
-from yta.queue import DownloadFailed
+from yta.queue import DownloadFailed, PauseRequested
 
 class _SilentLogger:
     """Swallows yt-dlp's console output; errors surface as exceptions,
@@ -36,6 +36,17 @@ def _short_reason(msg: str, limit: int = 80) -> str:
     msg = _ANSI.sub("", msg).removeprefix("ERROR: ").strip()
     first = msg.splitlines()[0] if msg else "download failed"
     return first if len(first) <= limit else first[: limit - 1] + "…"
+
+
+def _translate(exc: _YtDlpError) -> BaseException:
+    """yt-dlp wraps exceptions from progress hooks in DownloadError;
+    a wrapped PauseRequested must come back out as itself, not as a
+    user-visible failure."""
+    exc_info = getattr(exc, "exc_info", None)
+    cause = exc_info[1] if exc_info else exc.__cause__
+    if isinstance(cause, PauseRequested):
+        return cause
+    return DownloadFailed(_short_reason(str(exc)))
 
 
 @dataclass
@@ -92,5 +103,7 @@ class YtDlpDownloader:
         try:
             with YoutubeDL(opts) as ydl:
                 ydl.download([url])
+        except PauseRequested:
+            raise
         except _YtDlpError as exc:
-            raise DownloadFailed(_short_reason(str(exc))) from exc
+            raise _translate(exc) from exc

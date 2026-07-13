@@ -30,6 +30,14 @@ class DownloadFailed(Exception):
     """A download failed for a reason worth showing to the user."""
 
 
+class PauseRequested(Exception):
+    """Raised inside a progress callback to interrupt a download for pause.
+
+    Not an error: the worker returns the item to QUEUED and yt-dlp keeps
+    its .part file, so resuming continues from the same byte offset.
+    """
+
+
 @dataclass
 class DownloadItem:
     id: int
@@ -51,6 +59,7 @@ class DownloadQueue:
         self._order: list[int] = []
         self._next_id = 1
         self._active = 0
+        self._paused = False
         self._lock = threading.RLock()
         self._idle = threading.Condition(self._lock)
 
@@ -101,10 +110,28 @@ class DownloadQueue:
             self._parallel = min(4, max(1, int(n)))
         self._maybe_start()
 
+    @property
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    def pause(self) -> None:
+        with self._lock:
+            self._paused = True
+        # In-flight downloads interrupt themselves at their next
+        # downloading-phase progress tick via PauseRequested.
+
+    def resume(self) -> None:
+        with self._lock:
+            self._paused = False
+        self._maybe_start()
+
     def wait_idle(self, timeout: float | None = None) -> bool:
         with self._idle:
             return self._idle.wait_for(
-                lambda: self._active == 0 and not self._pending(), timeout)
+                lambda: self._active == 0 and (self._paused
+                                               or not self._pending()),
+                timeout)
 
     def _pending(self) -> list[DownloadItem]:
         return [self._items[i] for i in self._order
@@ -113,6 +140,8 @@ class DownloadQueue:
     def _maybe_start(self) -> None:
         to_start = []
         with self._lock:
+            if self._paused:
+                return
             for item in self._pending():
                 if self._active >= self._parallel:
                     break
@@ -126,6 +155,8 @@ class DownloadQueue:
 
     def _run(self, item: DownloadItem) -> None:
         def on_progress(phase: str, percent: float) -> None:
+            if phase == "downloading" and self._paused:
+                raise PauseRequested()
             with self._lock:
                 item.status = (Status.CONVERTING if phase == "converting"
                                else Status.DOWNLOADING)
@@ -135,6 +166,10 @@ class DownloadQueue:
         try:
             self._downloader.download(item.url, item.audio_format,
                                       item.output_dir, on_progress)
+        except PauseRequested:
+            with self._lock:
+                item.status = Status.QUEUED
+                item.progress = 0.0
         except DownloadFailed as exc:
             with self._lock:
                 item.status = Status.ERROR
