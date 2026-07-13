@@ -29,3 +29,7 @@ Note: quitting aborts in-flight downloads; finished files are never touched.
 ## Development
 
     .venv/bin/python -m pytest
+
+## License
+
+MIT — see [LICENSE](LICENSE).
